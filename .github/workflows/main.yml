@@ -5,7 +5,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: docker run —rm -v «$PWD:/src» -w /src pspdev/pspdev make
+      - run: docker run -v ${{ github.workspace }}:/src -w /src pspdev/pspdev make
       - uses: actions/upload-artifact@v4
         with:
           name: EBOOT
