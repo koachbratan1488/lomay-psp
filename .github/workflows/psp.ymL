@@ -1,0 +1,12 @@
+name: psp
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker run —rm -v «$PWD:/src» -w /src pspdev/pspdev make
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EBOOT
+          path: EBOOT.PBP
