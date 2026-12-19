@@ -13,6 +13,19 @@ PSP_MODULE_INFO("Lomay", 0, 1, 0);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 PSP_HEAP_SIZE_KB(-1024);
 
+/* выход кнопкой HOME */
+static int exitCb(int a, int b, void *c) { sceKernelExitGame(); return 0; }
+static int cbThread(SceSize args, void *argp) {
+    int id = sceKernelCreateCallback("exit", exitCb, NULL);
+    sceKernelRegisterExitCallback(id);
+    sceKernelSleepThreadCB();
+    return 0;
+}
+static void setupExit(void) {
+    int t = sceKernelCreateThread("cb", cbThread, 0x11, 0xFA0, 0, NULL);
+    if (t >= 0) sceKernelStartThread(t, 0, NULL);
+}
+
 #define W 64
 #define H 24
 #define D 64
@@ -236,12 +249,15 @@ static int hits(float x, float y, float z) {
 }
 
 int main(void) {
-    static const char *tools[] = {"HAMMER", "GUN", "BOMB"};
+    static const char *tools[] = {"HAMMER", "GUN", "BOMB", "SHOTGUN", "MINIGUN", "ROCKET", "LASER"};
+    static const float pw[] = {1, 2, 4};
+    int pwi = 0;
     float px = 30, py = 0, pz = 56, vy = 0, yaw = 0, pitch = .1f, cool = 0;
     int tool = 0, ground = 1;
     unsigned old = 0;
     void *draw = (void *)0;
 
+    setupExit();
     pspDebugScreenInitEx(NULL, PSP_DISPLAY_PIXEL_FORMAT_8888, 0);
     sceGuInit();
     sceGuStart(GU_DIRECT, list);
@@ -272,9 +288,11 @@ int main(void) {
         unsigned b = pad.Buttons, press = b & ~old;
         old = b;
 
-        if (press & PSP_CTRL_START) build();
-        if (press & PSP_CTRL_UP) tool = (tool + 1) % 3;
-        if (press & PSP_CTRL_DOWN) tool = (tool + 2) % 3;
+        if ((b & PSP_CTRL_SELECT) && (b & PSP_CTRL_START)) sceKernelExitGame();
+        if ((press & PSP_CTRL_START) && !(b & PSP_CTRL_SELECT)) build();
+        if (press & PSP_CTRL_UP) tool = (tool + 1) % 7;
+        if (press & PSP_CTRL_DOWN) tool = (tool + 6) % 7;
+        if (press & PSP_CTRL_SELECT) pwi = (pwi + 1) % 3;
         if (b & PSP_CTRL_SQUARE) yaw += 2.4f * dt;
         if (b & PSP_CTRL_CIRCLE) yaw -= 2.4f * dt;
         if (b & PSP_CTRL_TRIANGLE) pitch += 1.8f * dt;
@@ -304,29 +322,41 @@ int main(void) {
         float ex = px + rnd(shake), ey = py + 3 + rnd(shake), ez = pz + rnd(shake);
         float dx = -s * cosf(pitch), dy = sinf(pitch), dz = -c * cosf(pitch);
         cool -= dt;
+        float pf = sqrtf(pw[pwi]);
         if ((b & PSP_CTRL_RTRIGGER) && cool <= 0) {
-            if (tool == 2) {
+            if (tool == 2 || tool == 5) {
                 if (!bomb.on) {
-                    Part p = {ex, ey, ez, dx*18, dy*18 + 3, dz*18, 2.0f, 0, 1};
+                    float sp = tool == 5 ? 42 : 18;
+                    Part p = {ex, ey, ez, dx*sp, dy*sp + (tool == 5 ? 0 : 3), dz*sp, tool == 5 ? 4.0f : 2.0f, tool == 5, 1};
                     bomb = p;
+                    if (tool == 5) shake = shake > .6f ? shake : .6f;
                 }
             } else {
-                float reach = tool ? 60 : 7;
-                for (float t = 0; t < reach; t += .2f)
-                    if (get((int)floorf(ex+dx*t), (int)floorf(ey+dy*t), (int)floorf(ez+dz*t))) {
-                        blast(ex+dx*t, ey+dy*t, ez+dz*t, tool ? 1.2f : 2.2f);
-                        break;
-                    }
+                int rays = tool == 3 ? 7 : 1;
+                float reach = tool == 0 ? 7 : tool == 6 ? 90 : 60;
+                float spread = tool == 3 ? .14f : tool == 4 ? .04f : 0;
+                float rad = tool == 0 ? 2.2f : tool == 3 ? 1.1f : tool == 6 ? 1.4f : 1.2f;
+                for (int r = 0; r < rays; r++) {
+                    float rx = dx + rnd(spread), ry = dy + rnd(spread), rz = dz + rnd(spread);
+                    for (float t = 0; t < reach; t += .2f)
+                        if (get((int)floorf(ex+rx*t), (int)floorf(ey+ry*t), (int)floorf(ez+rz*t))) {
+                            blast(ex+rx*t, ey+ry*t, ez+rz*t, rad * pf);
+                            break;
+                        }
+                }
+                if (tool == 3 || tool == 4) { float k = tool == 3 ? .5f : .2f; if (shake < k) shake = k; }
             }
-            cool = tool == 1 ? .15f : .4f;
+            cool = tool == 0 ? .4f : tool == 1 ? .15f : tool == 2 ? .6f : tool == 3 ? .8f : tool == 4 ? .06f : tool == 5 ? 1.0f : .05f;
         }
         if (bomb.on) {
-            bomb.vy -= 25 * dt;
+            if (!bomb.c) bomb.vy -= 25 * dt;
             float x = bomb.x + bomb.vx*dt, y = bomb.y + bomb.vy*dt, z = bomb.z + bomb.vz*dt;
-            if (solid(x, y, z)) { bomb.vx *= -.3f; bomb.vy *= -.3f; bomb.vz *= -.3f; }
-            else { bomb.x = x; bomb.y = y; bomb.z = z; }
+            if (solid(x, y, z)) {
+                if (bomb.c) bomb.t = 0;
+                else { bomb.vx *= -.3f; bomb.vy *= -.3f; bomb.vz *= -.3f; }
+            } else { bomb.x = x; bomb.y = y; bomb.z = z; }
             bomb.t -= dt;
-            if (bomb.t <= 0) { blast(bomb.x, bomb.y, bomb.z, 5); bomb.on = 0; }
+            if (bomb.t <= 0) { blast(bomb.x, bomb.y, bomb.z, (bomb.c ? 4.0f : 5.0f) * pf); bomb.on = 0; }
         }
         if (fall) collapse();
         chunkStep(dt);
@@ -356,7 +386,7 @@ int main(void) {
                     p->on = 0; continue;
                 }
             }
-            unsigned col = i == MAXP ? 0xff303030 : pal[p->c];
+            unsigned col = i == MAXP ? (bomb.c ? 0xff1a6aff : 0xff303030) : pal[p->c];
             for (int f = 0; f < 6; f++) for (int k = 0; k < 6; k++) {
                 const unsigned char *v = F[f][TRI[k]];
                 Vtx q = {shade(col, light[f]), p->x + v[0]*sz - sz/2, p->y + v[1]*sz - sz/2, p->z + v[2]*sz - sz/2};
@@ -414,7 +444,7 @@ int main(void) {
         pspDebugScreenSetOffset((int)draw);
         pspDebugScreenEnableBackColor(0);
         pspDebugScreenSetXY(1, 1);
-        pspDebugScreenPrintf("%s", tools[tool]);
+        pspDebugScreenPrintf("%s  x%d", tools[tool], (int)pw[pwi]);
         pspDebugScreenSetXY(33, 16);
         pspDebugScreenPrintf("+");
         sceDisplayWaitVblankStart();
