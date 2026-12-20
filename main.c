@@ -9,11 +9,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-PSP_MODULE_INFO("Lomay", 0, 1, 0);
+PSP_MODULE_INFO("Lomay2", 0, 1, 0);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 PSP_HEAP_SIZE_KB(-1024);
 
-/* выход кнопкой HOME */
 static int exitCb(int a, int b, void *c) { sceKernelExitGame(); return 0; }
 static int cbThread(SceSize args, void *argp) {
     int id = sceKernelCreateCallback("exit", exitCb, NULL);
@@ -33,24 +32,27 @@ static void setupExit(void) {
 #define NC ((W/CS)*(D/CS))
 #define ID(x,y,z) ((x)+W*((z)+D*(y)))
 #define MAXP 400
-#define MAXV 6000
-#define MAXCH 8
+#define MAXB 6
 
-typedef struct { unsigned color; float x, y, z; } Vtx;
+typedef struct { float u, v; unsigned c; float x, y, z; } Vtx;
+typedef struct { unsigned c; float x, y, z; } Vc;
 typedef struct { float x, y, z, vx, vy, vz, t; int c, on; } Part;
-typedef struct { int start, n, drop, on; float off, v; } Chunk;
+typedef struct { signed char x, y, z; unsigned char c; } Vox;
+typedef struct {
+    int on, sleep, nv, npts, nverts;
+    float p[3], v[3], w[3], R[9], k, rest, rad, age;
+    float pts[48][3];
+    Vox *vox; Vtx *mesh;
+} Body;
 
 static unsigned char grid[W*H*D], seen[W*H*D];
 static int queue[W*H*D], dirty[NC], count[NC], fall;
 static Vtx *mesh[NC];
 static Part parts[MAXP], bomb;
-static Chunk ch[MAXCH];
-static short cx[MAXV], cy[MAXV], cz[MAXV];
-static unsigned char cc[MAXV];
-static int used;
-static float shake, lx, ly, lz;
-static unsigned int __attribute__((aligned(16))) list[65536];
-/* ABGR: кирпич, бежевый, голубой, дерево, крыша */
+static Body bd[MAXB];
+static float shake, lx, ly, lz, anim;
+static unsigned int __attribute__((aligned(16))) list[262144];
+static unsigned __attribute__((aligned(16))) tex[64*32];
 static const unsigned pal[] = {0, 0xff3f49b4, 0xffa2d3e3, 0xffffe39f, 0xff40648a, 0xff61564d, 0xff9a9a9a, 0xff6a6a6a};
 
 static int get(int x, int y, int z) {
@@ -66,105 +68,17 @@ static void mark(int x, int z) {
         if (i >= 0 && k >= 0 && i < W && k < D) dirty[i/CS + (W/CS)*(k/CS)] = 1;
     }
 }
+static float rnd(float a) { return (rand() % 2001 - 1000) / 1000.0f * a; }
 static void spawn(float x, float y, float z, int c, float vx, float vy, float vz) {
     static int next;
     Part p = {x, y, z, vx, vy, vz, c >= 6 ? 1.2f : 4.0f, c, 1};
     parts[next] = p;
     next = (next + 1) % MAXP;
 }
-static float rnd(float a) { return (rand() % 2001 - 1000) / 1000.0f * a; }
-
-static void blast(float px, float py, float pz, float r) {
-    float dd = sqrtf((px-lx)*(px-lx) + (py-ly)*(py-ly) + (pz-lz)*(pz-lz));
-    float sh = 3.0f * r / (dd + 5);
-    if (sh > shake) shake = sh > 1.5f ? 1.5f : sh;
-    for (int x = px - r; x <= px + r; x++)
-    for (int y = py - r; y <= py + r; y++)
-    for (int z = pz - r; z <= pz + r; z++) {
-        int c = get(x, y, z);
-        float dx = x + .5f - px, dy = y + .5f - py, dz = z + .5f - pz;
-        if (!c || dx*dx + dy*dy + dz*dz > r*r) continue;
-        grid[ID(x,y,z)] = 0;
-        mark(x, z);
-        fall = 1;
-        if (rand() % 3 == 0) spawn(x+.5f, y+.5f, z+.5f, c, dx*3+rnd(2), dy*3+4, dz*3+rnd(2));
-        if (rand() % 6 == 0) spawn(x+.5f, y+.5f, z+.5f, 6, rnd(4), 2+rnd(2), rnd(4));
-    }
-}
-
-static int nbrs(int i, int *n) {
-    int x = i % W, z = (i / W) % D, y = i / (W*D);
-    n[0] = x > 0 ? i-1 : -1;   n[1] = x < W-1 ? i+1 : -1;
-    n[2] = z > 0 ? i-W : -1;   n[3] = z < D-1 ? i+W : -1;
-    n[4] = y > 0 ? i-W*D : -1; n[5] = y < H-1 ? i+W*D : -1;
-    return 6;
-}
-/* всё, что не связано с землёй, падает целыми кусками */
-static void collapse(void) {
-    int head = 0, tail = 0, n[6];
-    memset(seen, 0, sizeof(seen));
-    for (int i = 0; i < W*D; i++) if (grid[i]) { seen[i] = 1; queue[tail++] = i; }
-    while (head < tail) {
-        int i = queue[head++]; nbrs(i, n);
-        for (int k = 0; k < 6; k++)
-            if (n[k] >= 0 && grid[n[k]] && !seen[n[k]]) { seen[n[k]] = 1; queue[tail++] = n[k]; }
-    }
-    for (int s = W*D; s < W*H*D; s++) {
-        if (!grid[s] || seen[s]) continue;
-        int h2 = 0, t2 = 0;
-        queue[t2++] = s; seen[s] = 1;
-        while (h2 < t2) {
-            int i = queue[h2++]; nbrs(i, n);
-            for (int k = 0; k < 6; k++)
-                if (n[k] >= 0 && grid[n[k]] && !seen[n[k]]) { seen[n[k]] = 1; queue[t2++] = n[k]; }
-        }
-        int cnt = t2, slot = -1;
-        if (cnt >= 12 && cnt <= MAXV - used)
-            for (int k = 0; k < MAXCH; k++) if (!ch[k].on) { slot = k; break; }
-        for (int q = 0; q < cnt; q++) {
-            int i = queue[q], x = i % W, z = (i / W) % D, y = i / (W*D);
-            if (slot >= 0) { cx[used+q] = x; cy[used+q] = y; cz[used+q] = z; cc[used+q] = grid[i]; }
-            else if (cnt < 400 && rand() % 3 == 0) spawn(x+.5f, y+.5f, z+.5f, grid[i], rnd(3), 0, rnd(3));
-            grid[i] = 0;
-            mark(x, z);
-        }
-        if (slot >= 0) {
-            int drop = H;
-            for (int q = 0; q < cnt; q++) {
-                int k = 0, j = used + q;
-                while (cy[j] - k > 0 && !get(cx[j], cy[j]-k-1, cz[j])) k++;
-                if (k < drop) drop = k;
-            }
-            Chunk c = {used, cnt, drop < 1 ? 1 : drop, 1, 0, 0};
-            ch[slot] = c;
-            used += cnt;
-        }
-    }
-    fall = 0;
-}
-static void chunkStep(float dt) {
-    int any = 0;
-    for (int k = 0; k < MAXCH; k++) {
-        Chunk *c = &ch[k];
-        if (!c->on) continue;
-        any = 1;
-        c->v += 28 * dt; c->off += c->v * dt;
-        if (c->off < c->drop) continue;
-        for (int q = 0; q < c->n; q++) {
-            int j = c->start + q, y = cy[j] - c->drop, i = ID(cx[j], y, cz[j]);
-            if (grid[i] || (c->v > 11 && rand() % 3 == 0))
-                spawn(cx[j]+.5f, y+.5f, cz[j]+.5f, cc[j], rnd(c->v*.4f), rnd(c->v*.3f)+2, rnd(c->v*.4f));
-            else grid[i] = cc[j];
-            mark(cx[j], cz[j]);
-        }
-        if (c->v * c->n > 3000 && shake < 1) shake = c->v * c->n / 30000.0f + .3f;
-        c->on = 0; fall = 1;
-    }
-    if (!any) used = 0;
-}
 
 static unsigned shade(unsigned c, int p) {
     unsigned r = (c & 255) * p / 100, g = ((c >> 8) & 255) * p / 100, b = ((c >> 16) & 255) * p / 100;
+    if (r > 255) r = 255; if (g > 255) g = 255; if (b > 255) b = 255;
     return 0xff000000 | (b << 16) | (g << 8) | r;
 }
 static const signed char N[6][3] = {{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
@@ -186,25 +100,33 @@ static int aoval(int x, int y, int z, int f, const unsigned char *p) {
     if (s1 && s2) return 55;
     return 100 - 15 * (s1 + s2 + cr);
 }
+/* все видимые грани одного кубика; o == NULL: только посчитать */
+static int emit(Vtx *o, int x, int y, int z, int v, float ox, float oy, float oz, int skipFloor) {
+    int n = 0;
+    for (int f = 0; f < 6; f++) {
+        if (get(x+N[f][0], y+N[f][1], z+N[f][2]) || (skipFloor && f == 3 && y == 0)) continue;
+        if (o) {
+            int base = light[f] - ((x*7 + y*13 + z*5) & 7), ax[2], m = 0;
+            for (int i = 0; i < 3; i++) if (!N[f][i]) ax[m++] = i;
+            float tu = v == 1 ? .5f : 0;
+            for (int k = 0; k < 6; k++) {
+                const unsigned char *p = F[f][TRI[k]];
+                Vtx q = {tu + p[ax[0]] * .5f, (float)p[ax[1]], shade(pal[v], base * aoval(x, y, z, f, p) / 100),
+                         x + p[0] + ox, y + p[1] + oy, z + p[2] + oz};
+                o[n + k] = q;
+            }
+        }
+        n += 6;
+    }
+    return n;
+}
 static int faces(int c, Vtx *out) {
     int x0 = (c % (W/CS)) * CS, z0 = (c / (W/CS)) * CS, n = 0;
     for (int y = 0; y < H; y++)
     for (int z = z0; z < z0 + CS; z++)
     for (int x = x0; x < x0 + CS; x++) {
         int v = get(x, y, z);
-        if (!v) continue;
-        for (int f = 0; f < 6; f++) {
-            if (get(x+N[f][0], y+N[f][1], z+N[f][2]) || (f == 3 && y == 0)) continue;
-            if (out) {
-                int base = light[f] - ((x*7 + y*13 + z*5) & 7);
-                for (int k = 0; k < 6; k++) {
-                    const unsigned char *p = F[f][TRI[k]];
-                    Vtx q = {shade(pal[v], base * aoval(x, y, z, f, p) / 100), x + p[0], y + p[1], z + p[2]};
-                    out[n + k] = q;
-                }
-            }
-            n += 6;
-        }
+        if (v) n += emit(out ? out + n : NULL, x, y, z, v, 0, 0, 0, 1);
     }
     return n;
 }
@@ -214,6 +136,185 @@ static void remesh(int c) {
     mesh[c] = count[c] ? memalign(16, count[c] * sizeof(Vtx)) : NULL;
     if (mesh[c]) faces(c, mesh[c]); else count[c] = 0;
     dirty[c] = 0;
+}
+
+/* ---------- твёрдые тела ---------- */
+static void freeBody(Body *b) { free(b->vox); free(b->mesh); b->vox = NULL; b->mesh = NULL; b->on = 0; }
+static void toWorld(Body *b, float lx_, float ly_, float lz_, float *o) {
+    const float *R = b->R;
+    o[0] = b->p[0] + R[0]*lx_ + R[1]*ly_ + R[2]*lz_;
+    o[1] = b->p[1] + R[3]*lx_ + R[4]*ly_ + R[5]*lz_;
+    o[2] = b->p[2] + R[6]*lx_ + R[7]*ly_ + R[8]*lz_;
+}
+static void bake(Body *b) {
+    for (int q = 0; q < b->nv; q++) {
+        float w[3]; toWorld(b, b->vox[q].x, b->vox[q].y, b->vox[q].z, w);
+        int x = (int)floorf(w[0]), y = (int)floorf(w[1]), z = (int)floorf(w[2]);
+        if (x < 0 || z < 0 || x >= W || z >= D) continue;
+        if (y < 0) y = 0;
+        while (y < H && get(x, y, z)) y++;
+        if (y < H) { grid[ID(x,y,z)] = b->vox[q].c; seen[ID(x,y,z)] = 1; mark(x, z); }
+    }
+}
+static void shatter(Body *b) {
+    for (int q = 0; q < b->nv; q++) if (rand() % 3 == 0) {
+        float w[3]; toWorld(b, b->vox[q].x, b->vox[q].y, b->vox[q].z, w);
+        spawn(w[0], w[1], w[2], b->vox[q].c, rnd(6) + b->v[0], rnd(5) + 3, rnd(6) + b->v[2]);
+    }
+    freeBody(b);
+}
+static int makeBody(int cnt) {
+    int slot = -1;
+    for (int k = 0; k < MAXB; k++) if (!bd[k].on) { slot = k; break; }
+    if (slot < 0) for (int k = 0; k < MAXB; k++) if (bd[k].sleep) { bake(&bd[k]); freeBody(&bd[k]); slot = k; break; }
+    if (slot < 0) return 0;
+    Body *b = &bd[slot];
+    memset(b, 0, sizeof(Body));
+    long sx = 0, sy = 0, sz = 0;
+    for (int q = 0; q < cnt; q++) { int i = queue[q]; sx += i % W; sz += (i / W) % D; sy += i / (W*D); }
+    int cx = sx / cnt, cy = sy / cnt, cz = sz / cnt;
+    b->vox = malloc(cnt * sizeof(Vox));
+    int nv = 0, surf = 0;
+    for (int q = 0; q < cnt; q++) {
+        int i = queue[q], x = i % W, z = (i / W) % D, y = i / (W*D), e = emit(NULL, x, y, z, 1, 0, 0, 0, 0);
+        Vox v = {x - cx, y - cy, z - cz, grid[i]};
+        b->vox[nv++] = v; b->nverts += e; if (e) surf++;
+    }
+    b->nv = nv;
+    b->mesh = memalign(16, b->nverts * sizeof(Vtx));
+    int n = 0, step = surf / 48 + 1, si = 0;
+    float rr = 0;
+    for (int q = 0; q < cnt; q++) {
+        int i = queue[q], x = i % W, z = (i / W) % D, y = i / (W*D);
+        int e = emit(b->mesh + n, x, y, z, grid[i], -cx - .5f, -cy - .5f, -cz - .5f, 0);
+        n += e;
+        float r2 = (float)((x-cx)*(x-cx) + (y-cy)*(y-cy) + (z-cz)*(z-cz));
+        rr += r2;
+        if (e && (si++ % step) == 0 && b->npts < 48) { b->pts[b->npts][0] = x - cx; b->pts[b->npts][1] = y - cy; b->pts[b->npts][2] = z - cz; b->npts++; }
+        if (r2 > b->rad) b->rad = r2;
+    }
+    b->rad = sqrtf(b->rad) + 1;
+    b->k = rr / nv * .67f + 1;
+    b->p[0] = cx + .5f; b->p[1] = cy + .5f; b->p[2] = cz + .5f;
+    b->R[0] = b->R[4] = b->R[8] = 1;
+    b->w[0] = rnd(.3f); b->w[2] = rnd(.3f);
+    b->on = 1;
+    return 1;
+}
+static void bodyStep(float dt) {
+    for (int k = 0; k < MAXB; k++) {
+        Body *b = &bd[k];
+        if (!b->on || b->sleep) continue;
+        int touch = 0;
+        b->age += dt;
+        for (int s = 0; s < 2; s++) {
+            float h = dt / 2;
+            b->v[1] -= 28 * h;
+            for (int i = 0; i < 3; i++) b->p[i] += b->v[i] * h;
+            float wl = sqrtf(b->w[0]*b->w[0] + b->w[1]*b->w[1] + b->w[2]*b->w[2]);
+            if (wl > 1e-4f) {
+                float ax = b->w[0]/wl, ay = b->w[1]/wl, az = b->w[2]/wl, th = wl*h, c = cosf(th), sn = sinf(th), t = 1 - c;
+                float dR[9] = {t*ax*ax + c, t*ax*ay - sn*az, t*ax*az + sn*ay,
+                               t*ax*ay + sn*az, t*ay*ay + c, t*ay*az - sn*ax,
+                               t*ax*az - sn*ay, t*ay*az + sn*ax, t*az*az + c}, nR[9];
+                for (int r = 0; r < 3; r++) for (int q = 0; q < 3; q++)
+                    nR[r*3+q] = dR[r*3]*b->R[q] + dR[r*3+1]*b->R[3+q] + dR[r*3+2]*b->R[6+q];
+                memcpy(b->R, nR, sizeof(nR));
+            }
+            for (int q = 0; q < b->npts; q++) {
+                float r[3], w[3], n[3] = {0,0,0};
+                toWorld(b, b->pts[q][0], b->pts[q][1], b->pts[q][2], w);
+                w[1] -= .5f;
+                if (!solid(w[0], w[1], w[2])) continue;
+                for (int i = 0; i < 3; i++) r[i] = w[i] - b->p[i];
+                for (int f = 0; f < 6; f++) if (!solid(w[0]+N[f][0], w[1]+N[f][1], w[2]+N[f][2])) for (int i = 0; i < 3; i++) n[i] += N[f][i];
+                float nl = sqrtf(n[0]*n[0] + n[1]*n[1] + n[2]*n[2]);
+                if (nl < .1f) { n[0] = 0; n[1] = 1; n[2] = 0; nl = 1; }
+                for (int i = 0; i < 3; i++) n[i] /= nl;
+                touch = 1;
+                float vel[3] = {b->v[0] + b->w[1]*r[2] - b->w[2]*r[1], b->v[1] + b->w[2]*r[0] - b->w[0]*r[2], b->v[2] + b->w[0]*r[1] - b->w[1]*r[0]};
+                float vn = vel[0]*n[0] + vel[1]*n[1] + vel[2]*n[2];
+                for (int i = 0; i < 3; i++) b->p[i] += n[i] * .02f;
+                if (vn >= 0) continue;
+                float rn[3] = {r[1]*n[2] - r[2]*n[1], r[2]*n[0] - r[0]*n[2], r[0]*n[1] - r[1]*n[0]};
+                float j = -1.15f * vn / (1 + (rn[0]*rn[0] + rn[1]*rn[1] + rn[2]*rn[2]) / b->k);
+                for (int i = 0; i < 3; i++) { b->v[i] += n[i] * j; b->w[i] += rn[i] * j / b->k; }
+                b->v[0] *= .99f; b->v[2] *= .99f;
+                if (-vn > 12 && shake < .5f) shake = .1f + b->nv / 4000.0f;
+            }
+        }
+        if (touch) { for (int i = 0; i < 3; i++) { b->w[i] *= 1 - dt * 1.6f; b->v[i] *= 1 - dt * .5f; } }
+        float vs = b->v[0]*b->v[0] + b->v[1]*b->v[1] + b->v[2]*b->v[2], ws = b->w[0]*b->w[0] + b->w[1]*b->w[1] + b->w[2]*b->w[2];
+        b->rest = touch && vs < 6 && ws < .25f ? b->rest + dt : 0;
+        if (b->rest > .6f || b->age > 14) { b->sleep = 1; b->v[0] = b->v[1] = b->v[2] = 0; b->w[0] = b->w[1] = b->w[2] = 0; }
+        if (b->p[1] < -30) freeBody(b);
+    }
+}
+
+static void blast(float px, float py, float pz, float r) {
+    float dd = sqrtf((px-lx)*(px-lx) + (py-ly)*(py-ly) + (pz-lz)*(pz-lz));
+    float sh = 3.0f * r / (dd + 5);
+    if (sh > shake) shake = sh > 1.5f ? 1.5f : sh;
+    for (int x = px - r; x <= px + r; x++)
+    for (int y = py - r; y <= py + r; y++)
+    for (int z = pz - r; z <= pz + r; z++) {
+        int c = get(x, y, z);
+        float dx = x + .5f - px, dy = y + .5f - py, dz = z + .5f - pz;
+        if (!c || dx*dx + dy*dy + dz*dz > r*r) continue;
+        grid[ID(x,y,z)] = 0;
+        mark(x, z);
+        fall = 1;
+        if (rand() % 3 == 0) spawn(x+.5f, y+.5f, z+.5f, c, dx*3+rnd(2), dy*3+4, dz*3+rnd(2));
+        if (rand() % 6 == 0) spawn(x+.5f, y+.5f, z+.5f, 6, rnd(4), 2+rnd(2), rnd(4));
+    }
+    for (int k = 0; k < MAXB; k++) {
+        Body *b = &bd[k];
+        if (!b->on) continue;
+        float ex = b->p[0] - px, ey = b->p[1] - py, ez = b->p[2] - pz, d = sqrtf(ex*ex + ey*ey + ez*ez);
+        if (d > b->rad + r * 1.5f) continue;
+        b->sleep = 0; b->rest = 0; b->age = 0;
+        if (b->nv < 300 && d < b->rad + r) { shatter(b); continue; }
+        float f = 18 * r / (d + 6);
+        b->v[0] += ex / (d + .1f) * f; b->v[1] += ey / (d + .1f) * f + 3; b->v[2] += ez / (d + .1f) * f;
+    }
+}
+
+static int nbrs(int i, int *n) {
+    int x = i % W, z = (i / W) % D, y = i / (W*D);
+    n[0] = x > 0 ? i-1 : -1;   n[1] = x < W-1 ? i+1 : -1;
+    n[2] = z > 0 ? i-W : -1;   n[3] = z < D-1 ? i+W : -1;
+    n[4] = y > 0 ? i-W*D : -1; n[5] = y < H-1 ? i+W*D : -1;
+    return 6;
+}
+/* всё, что не связано с землёй, становится твёрдым телом и падает */
+static void collapse(void) {
+    int head = 0, tail = 0, n[6];
+    for (int k = 0; k < MAXB; k++) if (bd[k].on) { bd[k].sleep = 0; bd[k].rest = 0; bd[k].age = 0; }
+    memset(seen, 0, sizeof(seen));
+    for (int i = 0; i < W*D; i++) if (grid[i]) { seen[i] = 1; queue[tail++] = i; }
+    while (head < tail) {
+        int i = queue[head++]; nbrs(i, n);
+        for (int k = 0; k < 6; k++)
+            if (n[k] >= 0 && grid[n[k]] && !seen[n[k]]) { seen[n[k]] = 1; queue[tail++] = n[k]; }
+    }
+    for (int s = W*D; s < W*H*D; s++) {
+        if (!grid[s] || seen[s]) continue;
+        int h2 = 0, t2 = 0;
+        queue[t2++] = s; seen[s] = 1;
+        while (h2 < t2) {
+            int i = queue[h2++]; nbrs(i, n);
+            for (int k = 0; k < 6; k++)
+                if (n[k] >= 0 && grid[n[k]] && !seen[n[k]]) { seen[n[k]] = 1; queue[t2++] = n[k]; }
+        }
+        int cnt = t2, made = cnt >= 12 ? makeBody(cnt) : 0;
+        for (int q = 0; q < cnt; q++) {
+            int i = queue[q], x = i % W, z = (i / W) % D, y = i / (W*D);
+            if (!made && cnt < 400 && rand() % 3 == 0) spawn(x+.5f, y+.5f, z+.5f, grid[i], rnd(3), 0, rnd(3));
+            grid[i] = 0;
+            mark(x, z);
+        }
+    }
+    fall = 0;
 }
 
 static void house(int x0, int z0, int w, int d, int h, int c) {
@@ -231,9 +332,10 @@ static void house(int x0, int z0, int w, int d, int h, int c) {
     }
 }
 static void build(void) {
+    for (int k = 0; k < MAXB; k++) if (bd[k].on) freeBody(&bd[k]);
     memset(grid, 0, sizeof(grid));
     memset(parts, 0, sizeof(parts));
-    bomb.on = 0;
+    bomb.on = 0; fall = 0;
     house(6, 8, 16, 13, 12, 1);
     house(38, 6, 13, 13, 18, 2);
     house(10, 34, 12, 10, 6, 4);
@@ -247,13 +349,33 @@ static int hits(float x, float y, float z) {
         if (get((int)floorf(x+a), (int)floorf(y+h), (int)floorf(z+b))) return 1;
     return 0;
 }
+static void maketex(void) {
+    srand(7);
+    for (int y = 0; y < 32; y++) for (int x = 0; x < 64; x++) {
+        int n = 205 + rand() % 51, lx_ = x % 32;
+        if (x >= 32) {
+            int row = y / 8, off = (row & 1) * 8;
+            if (y % 8 == 0 || (lx_ + off) % 16 == 0) n = 140 + rand() % 30;
+        }
+        tex[y*64 + x] = 0xff000000 | (n << 16) | (n << 8) | n;
+    }
+}
+/* куб заданного размера в данной точке */
+static int cube(Vtx *o, float x, float y, float z, float sx, float sy, float sz, unsigned col) {
+    int n = 0;
+    for (int f = 0; f < 6; f++) for (int k = 0; k < 6; k++) {
+        const unsigned char *p = F[f][TRI[k]];
+        Vtx q = {.25f, .5f, shade(col, light[f]), x + p[0]*sx, y + p[1]*sy, z + p[2]*sz};
+        o[n++] = q;
+    }
+    return n;
+}
 
 int main(void) {
     static const char *tools[] = {"HAMMER", "GUN", "BOMB", "SHOTGUN", "MINIGUN", "ROCKET", "LASER"};
     static const float pw[] = {1, 2, 4};
-    int pwi = 0;
+    int pwi = 0, tool = 0, ground = 1;
     float px = 30, py = 0, pz = 56, vy = 0, yaw = 0, pitch = .1f, cool = 0;
-    int tool = 0, ground = 1;
     unsigned old = 0;
     void *draw = (void *)0;
 
@@ -269,16 +391,15 @@ int main(void) {
     sceGuDepthRange(65535, 0);
     sceGuScissor(0, 0, 480, 272);
     sceGuEnable(GU_SCISSOR_TEST);
-    sceGuEnable(GU_DEPTH_TEST);
     sceGuDepthFunc(GU_GEQUAL);
     sceGuEnable(GU_CLIP_PLANES);
-    sceGuEnable(GU_FOG);
-    sceGuFog(70.0f, 165.0f, 0xffe6c89c);
+    sceGuFog(70.0f, 165.0f, 0xffe6d8b8);
     sceGuFinish();
     sceGuSync(0, 0);
     sceGuDisplay(GU_TRUE);
     sceCtrlSetSamplingCycle(0);
     sceCtrlSetSamplingMode(PSP_CTRL_MODE_ANALOG);
+    maketex();
     build();
 
     for (;;) {
@@ -319,17 +440,19 @@ int main(void) {
 
         lx = px; ly = py + 3; lz = pz;
         shake -= shake * 4 * dt; if (shake < .02f) shake = 0;
+        anim -= anim * 7 * dt; if (anim < .02f) anim = 0;
         float ex = px + rnd(shake), ey = py + 3 + rnd(shake), ez = pz + rnd(shake);
         float dx = -s * cosf(pitch), dy = sinf(pitch), dz = -c * cosf(pitch);
         cool -= dt;
         float pf = sqrtf(pw[pwi]);
         if ((b & PSP_CTRL_RTRIGGER) && cool <= 0) {
+            anim = 1;
             if (tool == 2 || tool == 5) {
                 if (!bomb.on) {
                     float sp = tool == 5 ? 42 : 18;
                     Part p = {ex, ey, ez, dx*sp, dy*sp + (tool == 5 ? 0 : 3), dz*sp, tool == 5 ? 4.0f : 2.0f, tool == 5, 1};
                     bomb = p;
-                    if (tool == 5) shake = shake > .6f ? shake : .6f;
+                    if (tool == 5 && shake < .6f) shake = .6f;
                 }
             } else {
                 int rays = tool == 3 ? 7 : 1;
@@ -338,11 +461,15 @@ int main(void) {
                 float rad = tool == 0 ? 2.2f : tool == 3 ? 1.1f : tool == 6 ? 1.4f : 1.2f;
                 for (int r = 0; r < rays; r++) {
                     float rx = dx + rnd(spread), ry = dy + rnd(spread), rz = dz + rnd(spread);
-                    for (float t = 0; t < reach; t += .2f)
-                        if (get((int)floorf(ex+rx*t), (int)floorf(ey+ry*t), (int)floorf(ez+rz*t))) {
-                            blast(ex+rx*t, ey+ry*t, ez+rz*t, rad * pf);
-                            break;
+                    for (float t = 0; t < reach; t += .2f) {
+                        float hx = ex+rx*t, hy = ey+ry*t, hz = ez+rz*t;
+                        int hit = get((int)floorf(hx), (int)floorf(hy), (int)floorf(hz));
+                        for (int k = 0; k < MAXB && !hit; k++) if (bd[k].on) {
+                            float ddx = hx - bd[k].p[0], ddy = hy - bd[k].p[1], ddz = hz - bd[k].p[2];
+                            if (ddx*ddx + ddy*ddy + ddz*ddz < 2.5f) hit = 1;
                         }
+                        if (hit) { blast(hx, hy, hz, rad * pf); break; }
+                    }
                 }
                 if (tool == 3 || tool == 4) { float k = tool == 3 ? .5f : .2f; if (shake < k) shake = k; }
             }
@@ -359,10 +486,10 @@ int main(void) {
             if (bomb.t <= 0) { blast(bomb.x, bomb.y, bomb.z, (bomb.c ? 4.0f : 5.0f) * pf); bomb.on = 0; }
         }
         if (fall) collapse();
-        chunkStep(dt);
+        bodyStep(dt);
         for (int i = 0; i < NC; i++) if (dirty[i]) remesh(i);
 
-        static Vtx __attribute__((aligned(16))) cubes[(MAXP + MAXV + 1) * 36];
+        static Vtx __attribute__((aligned(16))) cubes[(MAXP + 1) * 36];
         int n = 0;
         for (int i = 0; i <= MAXP; i++) {
             Part *p = i < MAXP ? &parts[i] : &bomb;
@@ -387,38 +514,53 @@ int main(void) {
                 }
             }
             unsigned col = i == MAXP ? (bomb.c ? 0xff1a6aff : 0xff303030) : pal[p->c];
-            for (int f = 0; f < 6; f++) for (int k = 0; k < 6; k++) {
-                const unsigned char *v = F[f][TRI[k]];
-                Vtx q = {shade(col, light[f]), p->x + v[0]*sz - sz/2, p->y + v[1]*sz - sz/2, p->z + v[2]*sz - sz/2};
-                cubes[n++] = q;
-            }
+            n += cube(cubes + n, p->x - sz/2, p->y - sz/2, p->z - sz/2, sz, sz, sz, col);
         }
-        for (int k = 0; k < MAXCH; k++) {
-            if (!ch[k].on) continue;
-            for (int q = 0; q < ch[k].n; q++) {
-                int j = ch[k].start + q;
-                for (int f = 0; f < 6; f++) for (int m = 0; m < 6; m++) {
-                    const unsigned char *v = F[f][TRI[m]];
-                    Vtx w = {shade(pal[cc[j]], light[f]), cx[j] + v[0], cy[j] - ch[k].off + v[1], cz[j] + v[2]};
-                    cubes[n++] = w;
-                }
-            }
-        }
-        sceKernelDcacheWritebackAll();
 
         static Vtx __attribute__((aligned(16))) floorq[16*16*6];
         int m = 0;
         for (int i = -4; i < 12; i++) for (int k = -4; k < 12; k++) for (int j = 0; j < 6; j++) {
             const unsigned char *v = F[2][TRI[j]];
-            Vtx q = {(i + k) & 1 ? 0xff4f8a6a : 0xff488062, (i + v[0]) * 8.0f, 0, (k + v[2]) * 8.0f};
+            Vtx q = {v[0] * .5f, (float)v[2], (i + k) & 1 ? 0xff4f8a6a : 0xff488062, (i + v[0]) * 8.0f, 0, (k + v[2]) * 8.0f};
             floorq[m++] = q;
+        }
+        /* оружие в руках */
+        static Vtx __attribute__((aligned(16))) tv[12 * 36];
+        int tn = 0;
+        switch (tool) {
+        case 0: tn += cube(tv + tn, -.08f, -.9f, 0, .16f, 1.5f, .16f, 0xff32648a);
+                tn += cube(tv + tn, -.3f, .5f, -.15f, .6f, .38f, .38f, 0xff9a9a9a); break;
+        case 2: tn += cube(tv + tn, -.3f, -.3f, -.3f, .6f, .6f, .6f, 0xff303030);
+                tn += cube(tv + tn, -.05f, .3f, -.05f, .1f, .25f, .1f, 0xff1a1aff); break;
+        case 5: tn += cube(tv + tn, -.25f, -.25f, -2.0f, .5f, .5f, 2.2f, 0xff3c6b4a);
+                tn += cube(tv + tn, -.3f, -.3f, -2.1f, .6f, .6f, .25f, 0xff222222); break;
+        case 6: tn += cube(tv + tn, -.2f, -.2f, -1.6f, .4f, .4f, 1.7f, 0xffeeeeee);
+                tn += cube(tv + tn, -.12f, .05f, -1.6f, .24f, .15f, 1.4f, 0xffffe030); break;
+        default: tn += cube(tv + tn, -.22f, -.3f, -1.5f, .44f, .5f, 1.9f, 0xff3a3a3a);
+                tn += cube(tv + tn, -.1f, -.7f, -.2f, .2f, .5f, .3f, 0xff32648a);
+                if (tool == 4) tn += cube(tv + tn, -.3f, -.4f, -1.2f, .6f, .6f, .6f, 0xff777777);
+                if (tool == 3) tn += cube(tv + tn, -.15f, -.5f, -1.2f, .3f, .2f, .8f, 0xff32648a); break;
         }
         sceKernelDcacheWritebackAll();
 
         sceGuStart(GU_DIRECT, list);
-        sceGuClearColor(0xffe6c89c);
+        sceGuClearColor(0xffe6d8b8);
         sceGuClearDepth(0);
         sceGuClear(GU_COLOR_BUFFER_BIT | GU_DEPTH_BUFFER_BIT);
+        sceGuDisable(GU_DEPTH_TEST); sceGuDisable(GU_TEXTURE_2D); sceGuDisable(GU_FOG);
+        static Vc sky[6];
+        const float yy[6] = {0, 0, 150, 0, 150, 150}, xx[6] = {0, 480, 0, 480, 480, 0};
+        for (int i = 0; i < 6; i++) { Vc q = {yy[i] > 0 ? 0xffe6d8b8 : 0xffd07f3f, xx[i], yy[i], 0}; sky[i] = q; }
+        sky[2].x = 0; sky[4].x = 480; sky[5].x = 0; sky[3].x = 480;
+        { Vc a = {0xffd07f3f, 0, 0, 0}, b2 = {0xffd07f3f, 480, 0, 0}, c2 = {0xffe6d8b8, 0, 150, 0}, d2 = {0xffe6d8b8, 480, 150, 0};
+          sky[0] = a; sky[1] = b2; sky[2] = c2; sky[3] = b2; sky[4] = d2; sky[5] = c2; }
+        sceKernelDcacheWritebackAll();
+        sceGuDrawArray(GU_TRIANGLES, GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, 6, 0, sky);
+        sceGuEnable(GU_DEPTH_TEST); sceGuEnable(GU_TEXTURE_2D); sceGuEnable(GU_FOG);
+        sceGuTexMode(GU_PSM_8888, 0, 0, 0);
+        sceGuTexImage(0, 64, 32, 64, tex);
+        sceGuTexFunc(GU_TFX_MODULATE, GU_TCC_RGB);
+        sceGuTexFilter(GU_NEAREST, GU_NEAREST);
         sceGumMatrixMode(GU_PROJECTION);
         sceGumLoadIdentity();
         sceGumPerspective(65, 16.0f / 9, .3f, 170);
@@ -430,14 +572,36 @@ int main(void) {
         sceGumTranslate(&eye);
         sceGumMatrixMode(GU_MODEL);
         sceGumLoadIdentity();
-        const int fmt = GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_3D;
+        const int fmt = GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_3D;
         sceGumDrawArray(GU_TRIANGLES, fmt, m, 0, floorq);
         for (int i = 0; i < NC; i++)
             for (int o = 0; o < count[i]; o += 65532) {
                 int part = count[i] - o > 65532 ? 65532 : count[i] - o;
                 sceGumDrawArray(GU_TRIANGLES, fmt, part, 0, mesh[i] + o);
             }
+        for (int k = 0; k < MAXB; k++) {
+            Body *bo = &bd[k];
+            if (!bo->on) continue;
+            ScePspFMatrix4 mt = {{bo->R[0], bo->R[3], bo->R[6], 0}, {bo->R[1], bo->R[4], bo->R[7], 0},
+                                 {bo->R[2], bo->R[5], bo->R[8], 0}, {bo->p[0], bo->p[1], bo->p[2], 1}};
+            sceGumLoadMatrix(&mt);
+            sceGumDrawArray(GU_TRIANGLES, fmt, bo->nverts, 0, bo->mesh);
+        }
+        sceGumLoadIdentity();
         if (n) sceGumDrawArray(GU_TRIANGLES, fmt, n, 0, cubes);
+
+        /* оружие поверх всего */
+        sceGuClear(GU_DEPTH_BUFFER_BIT);
+        sceGuDisable(GU_TEXTURE_2D); sceGuDisable(GU_FOG);
+        sceGumMatrixMode(GU_VIEW);
+        sceGumLoadIdentity();
+        sceGumMatrixMode(GU_MODEL);
+        sceGumLoadIdentity();
+        ScePspFVector3 off = {.75f, -.75f + (tool == 0 ? anim * .3f : 0), -1.4f + (tool == 0 ? 0 : anim * .3f)};
+        sceGumTranslate(&off);
+        sceGumRotateX(tool == 0 ? -anim * 1.3f : anim * .15f);
+        sceGumDrawArray(GU_TRIANGLES, fmt, tn, 0, tv);
+        sceGumLoadIdentity();
         sceGuFinish();
         sceGuSync(0, 0);
 
